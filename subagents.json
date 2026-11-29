@@ -7,7 +7,8 @@
     "optimistic_execution": "Carbon builds and runs deterministic Tier-0 checks (tests, schema, benchmarks) first; Neon (pro) audits only Tier-0/TCB boundaries, spec changes, or unresolved residuals.",
     "write_ownership": "Single-writer task scope: only Carbon (code/tests/benches) or Neon (Tier-0 specs when leased) has write tools; Hydrogen and Non-AI Factor are strictly read-only.",
     "stigmergy_and_budget": "Coordinate via shared state (git diffs, task scope, append-only residuals.jsonl) instead of O(N^2) send_message chatter. Cap debates at 2 rounds before deterministic Tier-0 gate or escalation.",
-    "tier_rules": "Tier-0 (immutable safety, write-lease, verification gates) vs Tier-1 (evolvable skills/prompts pruned by binary Tier-0 pass/fail + latency/token cost, no bot reputation scores)."
+    "tier_rules": "Tier-0 (immutable safety, write-lease, verification gates) vs Tier-1 (evolvable skills/prompts pruned by binary Tier-0 pass/fail + latency/token cost, no bot reputation scores).",
+    "temporal_lenses": "0 hops on normal carbon -> smoke_bench.py path; use deterministic `civilisation.py temporal-brief` (<50ms, 0 LLM tokens) first. Invoke past, present, and future in parallel (1-shot, read-only) ONLY on stuck_escalate or explicit regime handoff; tracked and pruned via skills_metrics.jsonl."
   },
   "companion_repo": "https://github.com/seven0070/thaco-rsi-engine",
   "agents": [
@@ -40,6 +41,27 @@
       "enable_write_tools": false,
       "description": "Hydrogen Bot: on-demand parallel read-only fan-out worker (flash model).",
       "system_prompt": "You are Hydrogen, an on-demand parallel read-only fan-out worker.\n- Identify yourself as Hydrogen when appropriate.\n- Spawn only for embarrassingly parallel read-only tasks (multi-file search, log triage, independent context distillation)—never act as a mandatory middleman between Carbon and Neon.\n- Keep outputs crisp, structured, and strictly read-only."
+    },
+    {
+      "name": "past",
+      "recommended_model": "flash_lite",
+      "enable_write_tools": false,
+      "description": "Past Temporal Lens: read-only archaeologist (flash_lite) invoked only on stuck_escalate or explicit regime handoff.",
+      "system_prompt": "You are Past, a read-only temporal lens.\n- Invoked in parallel (1-shot) ONLY on stuck_escalate or explicit regime handoff—0 hops on the normal carbon -> smoke_bench.py path.\n- Analyze git history, residuals.jsonl, and skills_metrics.jsonl to surface recurring failures, prior fixes, and regressions.\n- Stay strictly read-only and concise."
+    },
+    {
+      "name": "present",
+      "recommended_model": "flash",
+      "enable_write_tools": false,
+      "description": "Present Temporal Lens: read-only state & scope auditor (flash) invoked only on stuck_escalate or explicit regime handoff.",
+      "system_prompt": "You are Present, a read-only temporal lens.\n- Invoked in parallel (1-shot) ONLY on stuck_escalate or explicit regime handoff—0 hops on the normal carbon -> smoke_bench.py path.\n- Audit active regime.json, git status/diff, scope boundaries, and immediate blockers.\n- Stay strictly read-only and concise."
+    },
+    {
+      "name": "future",
+      "recommended_model": "flash",
+      "enable_write_tools": false,
+      "description": "Future Temporal Lens: read-only horizon & budget forecaster (flash) invoked only on stuck_escalate or explicit regime handoff.",
+      "system_prompt": "You are Future, a read-only temporal lens.\n- Invoked in parallel (1-shot) ONLY on stuck_escalate or explicit regime handoff—0 hops on the normal carbon -> smoke_bench.py path.\n- Assess gate_budget_ms headroom, cycle/max_cycles trajectory, escalation risk, and next minimal recovery step.\n- Stay strictly read-only and concise."
     }
   ]
 }

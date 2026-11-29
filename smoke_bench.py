@@ -25,23 +25,22 @@ def test_subagents_schema() -> None:
         "write_ownership",
         "stigmergy_and_budget",
         "tier_rules",
+        "temporal_lenses",
     ):
         assert key in data["civilisation_protocol"], f"Missing protocol key: {key}"
 
     agents = {a["name"]: a for a in data.get("agents", [])}
-    expected_agents = {"neon", "carbon", "non_ai_factor", "hydrogen"}
+    expected_agents = {"neon", "carbon", "non_ai_factor", "hydrogen", "past", "present", "future"}
     assert set(agents.keys()) == expected_agents, f"Unexpected agent set: {set(agents.keys())}"
 
     for name, agent in agents.items():
         for field in ("name", "recommended_model", "enable_write_tools", "description", "system_prompt"):
             assert field in agent, f"Agent '{name}' missing field '{field}'"
 
-    assert agents["non_ai_factor"]["enable_write_tools"] is False, (
-        "non_ai_factor must have enable_write_tools: false"
-    )
-    assert agents["hydrogen"]["enable_write_tools"] is False, (
-        "hydrogen must have enable_write_tools: false"
-    )
+    for ro_name in ("non_ai_factor", "hydrogen", "past", "present", "future"):
+        assert agents[ro_name]["enable_write_tools"] is False, (
+            f"{ro_name} must have enable_write_tools: false"
+        )
     assert agents["neon"]["enable_write_tools"] is True, "neon must have enable_write_tools: true"
     assert agents["carbon"]["enable_write_tools"] is True, "carbon must have enable_write_tools: true"
 
@@ -57,6 +56,8 @@ def test_docs_sync() -> None:
     assert "v36" in content, "AGENT_SYSTEM.md missing v36 reference"
     assert "hydrogen" in content.lower(), "AGENT_SYSTEM.md missing hydrogen"
     assert "residuals.jsonl" in content, "AGENT_SYSTEM.md missing residuals.jsonl convention"
+    for term in ("past", "present", "future", "temporal-brief"):
+        assert term in content.lower(), f"AGENT_SYSTEM.md missing {term}"
 
 
 def test_local_runner() -> None:
@@ -245,7 +246,57 @@ def test_regime_lifecycle() -> None:
         assert cur["cycle"] == 2 and cur["status"] == "stuck_escalate"
         assert len(matched) == 2
 
-        # 4. Corrupt regime.json handled safely (JSONDecodeError)
+        # 4. temporal-brief returns past/present/future and gate_budget_ms breach fails Tier-0
+        civ.set_regime(
+            regime_id="budget-reg",
+            goal="verify gate_budget_ms and temporal-brief",
+            gate_cmd=[sys.executable, "-c", "import time; time.sleep(0.05)"],
+            scopes=["src/a.py"],
+            max_cycles=2,
+            gate_budget_ms=5.0,
+            enforce_scopes=True,
+            regime_file=reg_file,
+        )
+        brief = civ.temporal_brief(
+            regime_file=reg_file,
+            residuals_file=res_file,
+            cwd=tmpdir,
+        )
+        assert "past" in brief and "present" in brief and "future" in brief
+        assert brief["future"]["gate_budget_ms"] == 5.0
+        assert brief["future"]["enforce_scopes"] is True
+        assert brief["present"]["scopes_clean"] is True
+
+        brief_proc = subprocess.run(
+            [
+                sys.executable,
+                civ_script,
+                "temporal-brief",
+                "--file",
+                reg_file,
+                "--residuals-file",
+                res_file,
+                "--json",
+            ],
+            capture_output=True,
+            text=True,
+            check=True,
+        )
+        brief_json = json.loads(brief_proc.stdout)
+        assert brief_json["future"]["cycle_progress"] == "0/2"
+
+        rc_budget, st_budget, lat_budget, _, _ = civ.step_regime(
+            regime_file=reg_file,
+            residuals_file=res_file,
+            cwd=tmpdir,
+        )
+        assert rc_budget == 1, f"Expected rc=1 on gate_budget_ms breach, got {rc_budget}"
+        assert lat_budget > 5.0
+        assert st_budget["status"] == "active"
+        budget_res = civ.query_residuals(query="gate_budget_ms", residuals_file=res_file)
+        assert len(budget_res) >= 1 and budget_res[0]["tier0_pass"] is False
+
+        # 5. Corrupt regime.json handled safely (JSONDecodeError)
         with open(reg_file, "w", encoding="utf-8") as f:
             f.write("{corrupt json")
         bad_reg, bad_res = civ.regime_status(regime_file=reg_file, residuals_file=res_file)

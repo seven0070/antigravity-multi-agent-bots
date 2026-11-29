@@ -11,12 +11,17 @@
     "subagents.json",
     "non_ai_factor_local.py",
     "README.md",
-    "AGENT_SYSTEM.md"
+    "AGENT_SYSTEM.md",
+    "regime.json",
+    "residuals.jsonl",
+    "skills_metrics.jsonl"
   ],
   "max_cycles": 3,
-  "cycle": 1,
+  "cycle": 2,
   "status": "converged",
-  "updated_at": "2026-11-29T03:28:21Z",
+  "gate_budget_ms": 2000,
+  "enforce_scopes": true,
+  "updated_at": "2026-11-29T04:16:36Z",
   "last_rc": 0,
-  "last_latency_ms": 474.17
+  "last_latency_ms": 708.8
 }

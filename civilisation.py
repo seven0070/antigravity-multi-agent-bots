@@ -7,6 +7,7 @@ Provides deterministic Tier-0 coordination primitives:
 - record-skill / summarize-skills: binary Tier-0 pass/fail + latency tracking
 - run-gate: execute a Tier-0 gate, measure latency, auto-log residual on failure
 - set-regime / regime-status / step-regime: bounded-cycle regime convergence & escalation
+- temporal-brief: 0-token deterministic Past/Present/Future brief (<50ms)
 """
 
 from __future__ import annotations
@@ -386,6 +387,46 @@ def run_gate(
     return rc, latency_ms, out, err
 
 
+def _git_lines(args: list[str], cwd: str = REPO_DIR, timeout: float = 5.0) -> list[str]:
+    try:
+        proc = subprocess.run(
+            ["git", *args],
+            shell=False,
+            cwd=cwd,
+            capture_output=True,
+            text=True,
+            timeout=timeout,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return []
+    if proc.returncode != 0:
+        return []
+    return [line for line in proc.stdout.splitlines() if line.strip()]
+
+
+def _parse_porcelain_paths(status_lines: list[str]) -> list[str]:
+    paths: list[str] = []
+    for line in status_lines:
+        if len(line) < 4:
+            continue
+        raw = line[3:].strip()
+        if " -> " in raw:
+            raw = raw.split(" -> ", 1)[1].strip()
+        if len(raw) >= 2 and raw[0] == '"' and raw[-1] == '"':
+            raw = raw[1:-1]
+        if raw:
+            paths.append(_norm_scope(raw))
+    return paths
+
+
+def _out_of_scope_files(files: list[str], scopes: list[str]) -> list[str]:
+    bad: list[str] = []
+    for f in files:
+        if not any(scopes_overlap(f, str(sc)) for sc in scopes):
+            bad.append(f)
+    return bad
+
+
 def set_regime(
     regime_id: str,
     goal: str,
@@ -394,6 +435,8 @@ def set_regime(
     max_cycles: int = 3,
     cycle: int = 0,
     status: str = "active",
+    gate_budget_ms: float | None = None,
+    enforce_scopes: bool = False,
     regime_file: str = DEFAULT_REGIME_FILE,
 ) -> dict[str, Any]:
     scope_list = list(scopes) if scopes else ["."]
@@ -417,8 +460,11 @@ def set_regime(
         "max_cycles": int(max_cycles),
         "cycle": int(cycle),
         "status": status,
+        "enforce_scopes": bool(enforce_scopes),
         "updated_at": _utc_now(),
     }
+    if gate_budget_ms is not None:
+        regime["gate_budget_ms"] = float(gate_budget_ms)
     _write_json(regime_file, regime)
     return regime
 
@@ -459,18 +505,61 @@ def step_regime(
     cycle = int(regime.get("cycle", 0)) + 1
     max_cycles = int(regime.get("max_cycles", 3))
     scopes = regime.get("scopes") or ["."]
-    primary_scope = str(scopes[0]) if isinstance(scopes, list) and scopes else "."
+    if not isinstance(scopes, list):
+        scopes = ["."]
+    primary_scope = str(scopes[0]) if scopes else "."
     regime_id = str(regime.get("id", "regime"))
     gate_cmd = regime.get("gate_cmd") or list(DEFAULT_GATE_CMD)
+    enforce_scopes = bool(regime.get("enforce_scopes", False))
+    gate_budget_ms = regime.get("gate_budget_ms")
 
-    rc, latency_ms, out, err = run_gate(
-        cmd=gate_cmd,
-        cell_id=f"regime:{regime_id}",
-        scope=primary_scope,
-        residuals_file=residuals_file,
-        cwd=cwd,
-        timeout=timeout,
-    )
+    t0 = time.perf_counter()
+    out, err = "", ""
+    scope_violations: list[str] = []
+    if enforce_scopes:
+        dirty = _parse_porcelain_paths(_git_lines(["status", "--porcelain"], cwd=cwd))
+        scope_violations = _out_of_scope_files(dirty, [str(s) for s in scopes])
+
+    if scope_violations:
+        latency_ms = (time.perf_counter() - t0) * 1000.0
+        rc = 1
+        err = f"Scope violation: out-of-scope files: {', '.join(scope_violations)}"
+        log_residual(
+            cell_id=f"regime:{regime_id}",
+            scope=primary_scope,
+            failure=err,
+            fix="pending",
+            tier0_pass=False,
+            latency_ms=latency_ms,
+            residuals_file=residuals_file,
+        )
+    else:
+        rc, latency_ms, out, err = run_gate(
+            cmd=gate_cmd,
+            cell_id=f"regime:{regime_id}",
+            scope=primary_scope,
+            residuals_file=residuals_file,
+            cwd=cwd,
+            timeout=timeout,
+        )
+        if rc == 0 and gate_budget_ms is not None:
+            try:
+                budget = float(gate_budget_ms)
+            except (TypeError, ValueError):
+                budget = None
+            if budget is not None and latency_ms > budget:
+                rc = 1
+                msg = f"Gate latency {latency_ms:.2f}ms exceeded gate_budget_ms {budget:.2f}ms"
+                err = (err + "\n" + msg).strip() if err else msg
+                log_residual(
+                    cell_id=f"regime:{regime_id}",
+                    scope=primary_scope,
+                    failure=msg,
+                    fix="pending",
+                    tier0_pass=False,
+                    latency_ms=latency_ms,
+                    residuals_file=residuals_file,
+                )
 
     if rc == 0:
         status = "converged"
@@ -486,6 +575,73 @@ def step_regime(
     regime["updated_at"] = _utc_now()
     _write_json(regime_file, regime)
     return rc, regime, latency_ms, out, err
+
+
+def temporal_brief(
+    regime_file: str = DEFAULT_REGIME_FILE,
+    residuals_file: str = DEFAULT_RESIDUALS_FILE,
+    skills_file: str = DEFAULT_SKILLS_FILE,
+    cwd: str = REPO_DIR,
+    limit: int = 5,
+) -> dict[str, Any]:
+    t0 = time.perf_counter()
+    git_log = _git_lines(["log", "-n", str(limit), "--oneline"], cwd=cwd)
+    status_lines = _git_lines(["status", "--porcelain"], cwd=cwd)
+    dirty_files = _parse_porcelain_paths(status_lines)
+
+    regime, matched_residuals = regime_status(
+        regime_file=regime_file,
+        residuals_file=residuals_file,
+        limit=limit,
+    )
+    if regime is None:
+        matched_residuals = query_residuals(residuals_file=residuals_file, limit=limit)
+
+    skills_summary = summarize_skills(skills_file=skills_file)
+
+    scopes = (regime.get("scopes") or ["."]) if regime else ["."]
+    if not isinstance(scopes, list):
+        scopes = ["."]
+    out_of_scope = _out_of_scope_files(dirty_files, [str(s) for s in scopes]) if regime else []
+
+    cycle = regime.get("cycle") if regime else None
+    max_cycles = regime.get("max_cycles") if regime else None
+    status = str(regime.get("status", "missing")) if regime else "missing"
+    gate_budget_ms = regime.get("gate_budget_ms") if regime else None
+    last_latency_ms = regime.get("last_latency_ms") if regime else None
+    headroom_ms: float | None = None
+    if gate_budget_ms is not None and last_latency_ms is not None:
+        try:
+            headroom_ms = round(float(gate_budget_ms) - float(last_latency_ms), 2)
+        except (TypeError, ValueError):
+            headroom_ms = None
+
+    return {
+        "past": {
+            "git_log": git_log,
+            "matching_residuals": matched_residuals,
+            "skills": skills_summary,
+        },
+        "present": {
+            "regime": regime,
+            "git_status": status_lines,
+            "dirty_files": dirty_files,
+            "out_of_scope_files": out_of_scope,
+            "scopes_clean": len(out_of_scope) == 0,
+        },
+        "future": {
+            "cycle": cycle,
+            "max_cycles": max_cycles,
+            "cycle_progress": f"{cycle}/{max_cycles}" if regime else "none",
+            "status": status,
+            "escalated": status == "stuck_escalate",
+            "gate_budget_ms": gate_budget_ms,
+            "last_latency_ms": last_latency_ms,
+            "headroom_ms": headroom_ms,
+            "enforce_scopes": bool(regime.get("enforce_scopes", False)) if regime else False,
+        },
+        "brief_latency_ms": round((time.perf_counter() - t0) * 1000.0, 2),
+    }
 
 
 def _parse_bool(val: str) -> bool:
@@ -548,6 +704,8 @@ def build_parser() -> argparse.ArgumentParser:
     p_set_reg.add_argument("--max-cycles", type=int, default=3)
     p_set_reg.add_argument("--cycle", type=int, default=0)
     p_set_reg.add_argument("--status", default="active")
+    p_set_reg.add_argument("--gate-budget-ms", type=float, default=None)
+    p_set_reg.add_argument("--enforce-scopes", action="store_true")
     p_set_reg.add_argument("--file", default=DEFAULT_REGIME_FILE)
 
     p_reg_stat = sub.add_parser("regime-status", help="Show regime state and matching residuals")
@@ -560,6 +718,13 @@ def build_parser() -> argparse.ArgumentParser:
     p_step_reg.add_argument("--file", default=DEFAULT_REGIME_FILE)
     p_step_reg.add_argument("--residuals-file", default=DEFAULT_RESIDUALS_FILE)
     p_step_reg.add_argument("--timeout", type=float, default=120.0)
+
+    p_brief = sub.add_parser("temporal-brief", help="0-token Past/Present/Future brief (<50ms)")
+    p_brief.add_argument("--file", default=DEFAULT_REGIME_FILE)
+    p_brief.add_argument("--residuals-file", default=DEFAULT_RESIDUALS_FILE)
+    p_brief.add_argument("--skills-file", default=DEFAULT_SKILLS_FILE)
+    p_brief.add_argument("--limit", type=int, default=5)
+    p_brief.add_argument("--json", action="store_true")
 
     return parser
 
@@ -661,6 +826,8 @@ def main(argv: list[str] | None = None) -> int:
                 max_cycles=args.max_cycles,
                 cycle=args.cycle,
                 status=args.status,
+                gate_budget_ms=args.gate_budget_ms,
+                enforce_scopes=args.enforce_scopes,
                 regime_file=args.file,
             )
         except ValueError as exc:
@@ -720,6 +887,32 @@ def main(argv: list[str] | None = None) -> int:
             f"rc={rc} latency={latency_ms:.1f}ms"
         )
         return rc
+
+    if args.command == "temporal-brief":
+        brief = temporal_brief(
+            regime_file=args.file,
+            residuals_file=args.residuals_file,
+            skills_file=args.skills_file,
+            limit=args.limit,
+        )
+        if args.json:
+            print(json.dumps(brief, ensure_ascii=False, indent=2))
+        else:
+            p, cur, fut = brief["past"], brief["present"], brief["future"]
+            reg = cur["regime"] or {}
+            print(f"[TEMPORAL BRIEF] ({brief['brief_latency_ms']:.1f}ms, 0 tokens)")
+            print(f"PAST: commits={len(p['git_log'])}, residuals={len(p['matching_residuals'])}, skills={len(p['skills'])}")
+            for line in p["git_log"][:3]:
+                print(f"  git: {line}")
+            print(
+                f"PRESENT: regime={reg.get('id', 'none')} dirty={len(cur['dirty_files'])} "
+                f"out_of_scope={len(cur['out_of_scope_files'])} scopes_clean={cur['scopes_clean']}"
+            )
+            print(
+                f"FUTURE: status={fut['status']} cycle={fut['cycle_progress']} "
+                f"escalated={fut['escalated']} budget_ms={fut['gate_budget_ms']} headroom_ms={fut['headroom_ms']}"
+            )
+        return 0
 
     return 2
 
