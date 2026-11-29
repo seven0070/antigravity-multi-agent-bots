@@ -1,0 +1,22 @@
+{
+  "id": "v36-civilisation",
+  "goal": "Maintain deterministic Tier-0 verification and disjoint cell coordination",
+  "gate_cmd": [
+    "/opt/pyenv/versions/3.12.16/bin/python3",
+    "/home/antigravity/seven0070/antigravity-multi-agent-bots/smoke_bench.py"
+  ],
+  "scopes": [
+    "civilisation.py",
+    "smoke_bench.py",
+    "subagents.json",
+    "non_ai_factor_local.py",
+    "README.md",
+    "AGENT_SYSTEM.md"
+  ],
+  "max_cycles": 3,
+  "cycle": 1,
+  "status": "converged",
+  "updated_at": "2026-11-29T03:28:21Z",
+  "last_rc": 0,
+  "last_latency_ms": 474.17
+}
